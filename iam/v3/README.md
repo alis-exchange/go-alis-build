@@ -82,6 +82,11 @@ Provides a client for authenticating users via OAuth2/OIDC.
 - Exchanges authorization codes for tokens (`ExchangeCode`).
 - Refreshes tokens (`Refresh`).
 - Validates tokens (`ValidateToken`, `Authenticate`) by syncing and verifying against JWKS public keys.
+  RS256 (RSA, 2048 bits or more) and ES256 (P-256) are accepted; the header's `alg` must match the
+  type of the key its `kid` names. A `kid` it does not know makes it fetch the JWKS again, at most
+  once a minute.
+- `KeySet` does the same for code that reads tokens itself: `authn.NewKeySet(jwksURL).Verify(ctx, token)`
+  checks the signature only; expiry, audience and the other claims are the caller's.
 
 **Example Usage:**
 

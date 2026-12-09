@@ -3,9 +3,7 @@ package authn
 
 import (
 	"bytes"
-	"crypto"
-	"crypto/rsa"
-	"crypto/sha256"
+	"context"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -13,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math/big"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -33,7 +30,20 @@ type Client struct {
 	// This will skip fetching the public keys from the JWKSURL, speeding up the authentication process.
 	// Do NOT set to true if the tokens are provided by the client in order to access YOUR service.
 	SkipSignatureValidation bool
-	keys                    sync.Map
+
+	keySetMu sync.Mutex
+	keySet   *KeySet
+}
+
+// keys returns the KeySet for JWKSURL, made on first use (and again if
+// JWKSURL changes).
+func (c *Client) keys() *KeySet {
+	c.keySetMu.Lock()
+	defer c.keySetMu.Unlock()
+	if c.keySet == nil || c.keySet.URL != c.JWKSURL {
+		c.keySet = NewKeySet(c.JWKSURL)
+	}
+	return c.keySet
 }
 
 // NewClient creates a basic client for the authorization server with common endpoints.
@@ -208,7 +218,7 @@ func (c *Client) ValidateToken(token string, now time.Time) error {
 	}
 
 	if !c.SkipSignatureValidation {
-		if err := c.validateSignature(parts[0], parts[1], parts[2], now); err != nil {
+		if err := c.keys().Verify(context.Background(), token); err != nil {
 			return err
 		}
 	}
@@ -260,7 +270,7 @@ func (c *Client) ValidateTokenWithAudience(token string, now time.Time, audience
 	}
 
 	if !c.SkipSignatureValidation {
-		if err := c.validateSignature(parts[0], parts[1], parts[2], now); err != nil {
+		if err := c.keys().Verify(context.Background(), token); err != nil {
 			return err
 		}
 	}
@@ -331,106 +341,11 @@ func decodeJWTPayload(token string) ([]byte, error) {
 	return base64.RawURLEncoding.DecodeString(parts[1])
 }
 
-func (c *Client) validateSignature(hdr, body, sig string, now time.Time) error {
-	// decode base64 header
-	header, err := base64.RawURLEncoding.DecodeString(hdr)
-	if err != nil {
-		return fmt.Errorf("failed to decode header: %w", err)
-	}
-	var headerMap map[string]any
-	if err := json.Unmarshal(header, &headerMap); err != nil {
-		return fmt.Errorf("failed to unmarshal header: %w", err)
-	}
-
-	// extract key id from decoded header
-	kid, ok := headerMap["kid"].(string)
-	if !ok {
-		return errors.New("missing kid in header")
-	}
-
-	// load key
-	key, ok := c.keys.Load(kid)
-	if !ok {
-		c.SyncPublicKeys(now) // sync incase missing
-		if key, ok = c.keys.Load(kid); !ok {
-			return fmt.Errorf("key not found for kid: %s", kid)
-		}
-	}
-
-	// decode jwt signature
-	signature, err := base64.RawURLEncoding.DecodeString(sig)
-	if err != nil {
-		return fmt.Errorf("failed to decode signature: %w", err)
-	}
-
-	// validate signature
-	hashed := sha256.Sum256([]byte(hdr + "." + body))
-	if err := rsa.VerifyPKCS1v15(key.(*rsa.PublicKey), crypto.SHA256, hashed[:], signature); err != nil {
-		return fmt.Errorf("signature verification failed: %w", err)
-	}
-	return nil
-}
-
-// SyncPublicKeys syncs the keys if one/more is missing.
+// SyncPublicKeys fetches the identity service's public keys, unless they were
+// fetched in the last minute. Calling it is optional: a token whose key is not
+// known yet makes the client fetch them.
 func (c *Client) SyncPublicKeys(now time.Time) {
-	// skip if all keys already loaded
-	today := now.Format("2006-01-02")
-	yesterday := now.AddDate(0, 0, -1).Format("2006-01-02")
-	var requireSync bool
-	if _, ok := c.keys.Load(today); !ok {
-		requireSync = true
-	}
-	if _, ok := c.keys.Load(yesterday); !ok {
-		requireSync = true
-	}
-	if !requireSync {
-		return
-	}
-
-	// fetch keys from endpoint
-	resp, err := http.Get(c.JWKSURL)
-	if err != nil {
+	if err := c.keys().Refresh(context.Background()); err != nil {
 		log.Printf("failed to get public keys: %v", err)
-		return
-	}
-	defer resp.Body.Close()
-
-	type JWKS struct {
-		Keys []struct {
-			Kid string `json:"kid"`
-			Mod string `json:"mod"`
-			N   string `json:"n"`
-			Exp string `json:"exp"`
-			E   string `json:"e"`
-		} `json:"keys"`
-	}
-
-	jwks := &JWKS{}
-	if err := json.NewDecoder(resp.Body).Decode(jwks); err != nil {
-		log.Printf("failed to decode public keys: %v", err)
-		return
-	}
-
-	for _, key := range jwks.Keys {
-		if key.N == "" {
-			key.N = key.Mod
-		}
-		if key.E == "" {
-			key.E = key.Exp
-		}
-		n, err := base64.RawURLEncoding.DecodeString(key.N)
-		if err != nil {
-			log.Printf("failed to decode modulus: %v", err)
-			continue
-		}
-		e, err := base64.RawURLEncoding.DecodeString(key.E)
-		if err != nil {
-			log.Printf("failed to decode exponent: %v", err)
-			continue
-		}
-		c.keys.Store(key.Kid, &rsa.PublicKey{
-			N: new(big.Int).SetBytes(n),
-			E: int(new(big.Int).SetBytes(e).Int64()),
-		})
 	}
 }
