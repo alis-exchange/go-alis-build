@@ -29,6 +29,12 @@
 // other non-navigation requests receive a 401 Unauthorized error instead of an
 // HTML login redirect.
 //
+// The tokens live in the AccessTokenCookie and RefreshTokenCookie cookies
+// ("access_token" and "refresh_token", host-only unless AuthCookiesDomain is
+// set). When a browser sends several cookies with the same name, for example
+// ones an older identity service left on a parent domain, each is tried in
+// turn, so a stale cookie never blocks sign-in.
+//
 //	mux.AuthenticatedGet("/profile", func(w http.ResponseWriter, r *http.Request) error {
 //		identity := iam.MustFromContext(r.Context())
 //		_, err := w.Write([]byte("Hello, " + identity.Email))
@@ -108,7 +114,10 @@
 //
 // The package reads these environment variables during initialization:
 //
-//   - IDENTITY_SERVICE_URL: required identity service URL for user authentication.
+//   - IDENTITY_SERVICE_URL: identity service URL for user authentication,
+//     required by the Authenticated* routes; registering one without it
+//     panics with a message naming the route. A service without
+//     authenticated routes (gRPC only, say) may leave it unset.
 //   - ALIS_OS_PROJECT: required Google Cloud project ID for system route checks.
 //   - K_SERVICE: optional Cloud Run marker used when constructing external URLs.
 package mux

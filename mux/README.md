@@ -49,6 +49,8 @@ Authenticated routes use built-in session token extraction (via cookies or heade
 
 If the request is a browser navigation, it will redirect the user to log in. If it is an API request, it will return a 401 Unauthorized error.
 
+Tokens live in the `access_token` and `refresh_token` cookies (host-only). To change them, set `mux.AccessTokenCookie`, `mux.RefreshTokenCookie` and `mux.AuthCookiesDomain` before registering routes. When a browser sends several cookies with the same name, for example ones an older identity service left on a parent domain, each one is tried, so a stale cookie never blocks sign-in.
+
 ```go
 package main
 
@@ -247,6 +249,6 @@ mux.AddGateway(func(w http.ResponseWriter, r *http.Request, handler mux.Func) er
 
 ## Environment Variables
 
-- `IDENTITY_SERVICE_URL` (Required): The URL of the IAM identity service used for user authentication.
+- `IDENTITY_SERVICE_URL` (Required for authenticated routes): The URL of the IAM identity service used for user authentication. A service with no `Authenticated*` route, such as a gRPC-only one, can leave it unset; registering an authenticated route without it panics at startup with a message naming the route.
 - `ALIS_OS_PROJECT` (Required): Your Google Cloud Project ID, used to validate system route caller identities.
 - `K_SERVICE`: Cloud Run environment variable, used to determine if the service is running in Cloud Run.
