@@ -1,8 +1,9 @@
 package serviceproxy
 
 type ConnOptions struct {
-	alias          string
-	allowedMethods []string
+	alias                string
+	allowedMethods       []string
+	allowServiceIdentity bool
 }
 
 // ConnOption is a functional option for the AddConn and RemoveConn methods.
@@ -35,5 +36,14 @@ func WithAlias(alias string) ConnOption {
 func WithAllowedMethods(methods ...string) ConnOption {
 	return func(opts *ConnOptions) {
 		opts.allowedMethods = methods
+	}
+}
+
+// WithServiceIdentity allows this service connection and alias to forward calls
+// without a caller credential. Only use it for routes authorized to act as the
+// proxy's service identity.
+func WithServiceIdentity() ConnOption {
+	return func(opts *ConnOptions) {
+		opts.allowServiceIdentity = true
 	}
 }

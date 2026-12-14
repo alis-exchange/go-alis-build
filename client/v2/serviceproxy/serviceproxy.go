@@ -39,17 +39,35 @@ var (
 
 // ServiceProxy is a gRPC service proxy that forwards requests to other services
 type ServiceProxy struct {
-	conns            map[string]*grpc.ClientConn
+	conns            map[string]proxyConn
 	allowedMethods   map[string]bool
 	mu               sync.RWMutex
 	requestMessages  map[string]any
 	responseMessages map[string]any
 }
 
+type proxyConn struct {
+	client               *grpc.ClientConn
+	allowServiceIdentity bool
+}
+
+func (f *ServiceProxy) forwardingConn(ctx context.Context, service, alias string) (*grpc.ClientConn, error) {
+	f.mu.RLock()
+	conn, ok := f.conns[alias+":"+service]
+	f.mu.RUnlock()
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "service %s not found in service proxy", service)
+	}
+	if !conn.allowServiceIdentity && !hasForwardedCaller(ctx) {
+		return nil, status.Error(codes.Unauthenticated, "a caller credential is required")
+	}
+	return conn.client, nil
+}
+
 // NewServiceProxy creates a new ServiceProxy
 func NewServiceProxy() *ServiceProxy {
 	return &ServiceProxy{
-		conns:            make(map[string]*grpc.ClientConn),
+		conns:            make(map[string]proxyConn),
 		allowedMethods:   make(map[string]bool),
 		requestMessages:  make(map[string]any),
 		responseMessages: make(map[string]any),
@@ -88,7 +106,7 @@ func (f *ServiceProxy) AddConn(service string, clientConn *grpc.ClientConn, opts
 	serviceKey := fmt.Sprintf("%s:%s", options.alias, service)
 
 	// Add the connection to the service proxy
-	f.conns[serviceKey] = clientConn
+	f.conns[serviceKey] = proxyConn{client: clientConn, allowServiceIdentity: options.allowServiceIdentity}
 
 	// Register allowed methods
 	// If no methods are provided, allow all methods in the service
@@ -207,12 +225,9 @@ func (f *ServiceProxy) ForwardUnaryRequest(ctx context.Context, req any, info *g
 		}
 	}
 
-	// Construct the service key using the alias and service name
-	serviceKey := fmt.Sprintf("%s:%s", alias, service)
-
-	// Ensure the service is registered in the service proxy
-	if _, ok := f.conns[serviceKey]; !ok {
-		return nil, status.Errorf(codes.NotFound, "service %s not found in service proxy", service)
+	conn, err := f.forwardingConn(ctx, service, alias)
+	if err != nil {
+		return nil, err
 	}
 
 	// Get the response message
@@ -222,7 +237,7 @@ func (f *ServiceProxy) ForwardUnaryRequest(ctx context.Context, req any, info *g
 	}
 	resp := proto.Clone(respMsg.(proto.Message))
 
-	if err := f.conns[serviceKey].Invoke(ctx, info.FullMethod, req, resp); err != nil {
+	if err := conn.Invoke(ctx, info.FullMethod, req, resp); err != nil {
 		return nil, err
 	}
 
@@ -247,18 +262,15 @@ func (f *ServiceProxy) ForwardServerStreamRequest(ctx context.Context, stream gr
 		}
 	}
 
-	// Construct the service key using the alias and service name
-	serviceKey := fmt.Sprintf("%s:%s", alias, service)
-
-	// Ensure the service is registered in the service proxy
-	if _, ok := f.conns[serviceKey]; !ok {
-		return status.Errorf(codes.NotFound, "service %s not found in service proxy", service)
+	conn, err := f.forwardingConn(ctx, service, alias)
+	if err != nil {
+		return err
 	}
 
 	// Check if the response message is already known
 	// If not, get the response message type from the client
 
-	outboundStream, err := f.conns[serviceKey].NewStream(ctx, &grpc.StreamDesc{
+	outboundStream, err := conn.NewStream(ctx, &grpc.StreamDesc{
 		ServerStreams: true,
 		ClientStreams: false,
 	}, info.FullMethod)
@@ -339,16 +351,13 @@ func (f *ServiceProxy) ForwardClientStreamRequest(ctx context.Context, stream gr
 		}
 	}
 
-	// Construct the service key using the alias and service name
-	serviceKey := fmt.Sprintf("%s:%s", alias, service)
-
-	// Ensure the service is registered in the service proxy
-	if _, ok := f.conns[serviceKey]; !ok {
-		return status.Errorf(codes.NotFound, "service %s not found in service proxy", service)
+	conn, err := f.forwardingConn(ctx, service, alias)
+	if err != nil {
+		return err
 	}
 
 	// Create outbound stream to backend service
-	outboundStream, err := f.conns[serviceKey].NewStream(ctx, &grpc.StreamDesc{
+	outboundStream, err := conn.NewStream(ctx, &grpc.StreamDesc{
 		ServerStreams: false,
 		ClientStreams: true,
 	}, info.FullMethod)
@@ -420,12 +429,9 @@ func (f *ServiceProxy) ForwardRestRequest(response http.ResponseWriter, request 
 		}
 	}
 
-	// Construct the service key using the alias and service name
-	serviceKey := fmt.Sprintf("%s:%s", alias, service)
-
-	// Ensure the service is registered in the service proxy
-	if _, ok := f.conns[serviceKey]; !ok {
-		http.Error(response, "service not found in service proxy", http.StatusNotFound)
+	conn, err := f.forwardingConn(request.Context(), service, alias)
+	if err != nil {
+		http.Error(response, status.Convert(err).Message(), grpcToHTTPStatus(status.Code(err)))
 		return
 	}
 
@@ -466,7 +472,7 @@ func (f *ServiceProxy) ForwardRestRequest(response http.ResponseWriter, request 
 	resp := proto.Clone(respMsg.(proto.Message))
 
 	// Invoke the gRPC method using the connection for the service
-	if err := f.conns[serviceKey].Invoke(request.Context(), request.RequestURI, req, resp); err != nil {
+	if err := conn.Invoke(request.Context(), request.RequestURI, req, resp); err != nil {
 		code := grpcToHTTPStatus(status.Code(err))
 		http.Error(response, err.Error(), code)
 		return

@@ -6,6 +6,21 @@ without having to write RPCs that only wrap the original RPCs.
 
 > **Note:** Only supports unary RPCs, server streaming RPCs, client streaming RPCs, and REST requests.
 
+## Caller credentials
+
+By default every registered connection requires a caller credential in outgoing
+gRPC metadata. Forwarding rejects a missing credential with `Unauthenticated`
+(HTTP 401 for REST). Pass a caller JWT in `x-alis-forwarded-authorization` or
+`authorization`, or attach an authenticated caller using trusted
+`x-alis-identity` metadata. Authenticate the caller before attaching that
+metadata. An inbound header or a connection's transport credentials do not
+satisfy this requirement.
+
+For routes explicitly authorized to invoke a backend as the proxy's service
+identity, register the backend with `WithServiceIdentity()`. The option applies
+to that service and alias. Keep browser routes that require a caller on their
+own registration.
+
 ## Usage
 
 Create a new ServiceProxy instance using `NewServiceProxy`
