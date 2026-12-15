@@ -93,7 +93,17 @@ func WithLoginHint(hint string) AuthorizeOption {
 
 // AuthorizeURLWithOptions builds the authorization URL like AuthorizeURL,
 // then applies opts. With no options the two are identical.
+//
+// WithPKCE has no effect here: the verifier has to be kept for the code's
+// exchange, which StartLogin does in its login cookie. Use StartLogin.
 func (c *Client) AuthorizeURLWithOptions(redirectURI, state, nonce string, opts ...AuthorizeOption) string {
+	values, _ := c.authorizeValues(redirectURI, state, nonce, opts...)
+	return c.AuthURL + "?" + values.Encode()
+}
+
+// authorizeValues is the authorization request's query, and whether an
+// option asked for PKCE (WithPKCE), whose marker it removes.
+func (c *Client) authorizeValues(redirectURI, state, nonce string, opts ...AuthorizeOption) (url.Values, bool) {
 	values := url.Values{}
 	values.Set("redirect_uri", redirectURI)
 	values.Set("state", state)
@@ -106,16 +116,66 @@ func (c *Client) AuthorizeURLWithOptions(redirectURI, state, nonce string, opts 
 	for _, opt := range opts {
 		opt(values)
 	}
-	return c.AuthURL + "?" + values.Encode()
+	_, pkce := values[pkceMarker]
+	values.Del(pkceMarker)
+	return values, pkce
+}
+
+// pkceMarker is how WithPKCE tells StartLogin to bind the sign-in: options
+// only write query parameters, and this one is removed before the URL is
+// built. It cannot be a real parameter's name.
+const pkceMarker = "\x00pkce"
+
+// WithPKCE binds the sign-in to the browser that starts it (RFC 7636, S256):
+// StartLogin keeps a fresh verifier in its login cookie and sends its
+// challenge, and CompleteLogin sends the verifier with the code, so a code
+// that reaches anyone else cannot be exchanged. Only StartLogin honours it.
+func WithPKCE() AuthorizeOption {
+	return func(q url.Values) { q.Set(pkceMarker, "S256") }
+}
+
+// WithResource names the resource the sign-in is for (RFC 8707): the
+// identity service makes it the tokens' aud. A host that signs its own
+// visitors in names its own origin (https://host), so the token works there
+// and nowhere else. The identity service decides which resources a sign-in
+// may name.
+func WithResource(resource string) AuthorizeOption {
+	return func(q url.Values) { q.Set("resource", resource) }
 }
 
 // ExchangeCode exchanges an authorization code for access and refresh tokens
 func (c *Client) ExchangeCode(redirectURI, code string) (*Tokens, error) {
-	return c.postToken(authorizationCode, code, redirectURI)
+	return c.postToken(&tokenRequest{GrantType: string(authorizationCode), Code: code, RedirectURI: redirectURI})
 }
 
+// ExchangeCodeWithVerifier is ExchangeCode for a sign-in started with PKCE:
+// it sends the verifier whose challenge the authorization request carried.
+func (c *Client) ExchangeCodeWithVerifier(redirectURI, code, verifier string) (*Tokens, error) {
+	return c.postToken(&tokenRequest{GrantType: string(authorizationCode), Code: code, RedirectURI: redirectURI, CodeVerifier: verifier})
+}
+
+// ExchangeRefreshToken trades a refresh token for another sign-in (RFC 8693
+// token exchange, a refresh token for a refresh token). Which trades the
+// identity service makes is its own: a workstation's shell trades the
+// browser's sign-in, bound to the workstation, once, for its machine's own.
+// The answer carries the new sign-in's refresh token and a first access
+// token for it.
+func (c *Client) ExchangeRefreshToken(subject string) (*Tokens, error) {
+	return c.postToken(&tokenRequest{
+		GrantType:          tokenExchange,
+		SubjectToken:       subject,
+		SubjectTokenType:   refreshTokenType,
+		RequestedTokenType: refreshTokenType,
+	})
+}
+
+const (
+	tokenExchange    = "urn:ietf:params:oauth:grant-type:token-exchange"
+	refreshTokenType = "urn:ietf:params:oauth:token-type:refresh_token"
+)
+
 func (c *Client) Refresh(tokens *Tokens) error {
-	newTokens, err := c.postToken(refreshToken, tokens.RefreshToken, "")
+	newTokens, err := c.postToken(&tokenRequest{GrantType: string(refreshToken), RefreshToken: tokens.RefreshToken})
 	if err != nil {
 		return err
 	}
@@ -137,28 +197,23 @@ type Tokens struct {
 	IDToken      string `json:"id_token,omitempty"`
 }
 
-func (c *Client) postToken(grantType grantType, grant, redirectURI string) (*Tokens, error) {
-	// build request body
-	type bodyType struct {
-		GrantType    string `json:"grant_type"`
-		ClientID     string `json:"client_id"`
-		ClientSecret string `json:"client_secret"`
-		Code         string `json:"code,omitempty"`
-		RedirectURI  string `json:"redirect_uri"`
-		RefreshToken string `json:"refresh_token,omitempty"`
-	}
-	body := &bodyType{
-		GrantType:    string(grantType),
-		ClientID:     c.ID,
-		ClientSecret: c.Secret,
-	}
-	switch grantType {
-	case refreshToken:
-		body.RefreshToken = grant
-	case authorizationCode:
-		body.Code = grant
-		body.RedirectURI = redirectURI
-	}
+// tokenRequest is a token endpoint request. The client's own id and secret
+// are added by postToken.
+type tokenRequest struct {
+	GrantType          string `json:"grant_type"`
+	ClientID           string `json:"client_id"`
+	ClientSecret       string `json:"client_secret"`
+	Code               string `json:"code,omitempty"`
+	RedirectURI        string `json:"redirect_uri"`
+	RefreshToken       string `json:"refresh_token,omitempty"`
+	CodeVerifier       string `json:"code_verifier,omitempty"`
+	SubjectToken       string `json:"subject_token,omitempty"`
+	SubjectTokenType   string `json:"subject_token_type,omitempty"`
+	RequestedTokenType string `json:"requested_token_type,omitempty"`
+}
+
+func (c *Client) postToken(body *tokenRequest) (*Tokens, error) {
+	body.ClientID, body.ClientSecret = c.ID, c.Secret
 	bytesBuffer := bytes.NewBuffer(nil)
 	jsonEncoder := json.NewEncoder(bytesBuffer)
 	if err := jsonEncoder.Encode(body); err != nil {
@@ -263,7 +318,40 @@ func (c *Client) AuthenticateWithAudience(tokens *Tokens, now time.Time, audienc
 }
 
 // ValidateTokenWithAudience validates the token and its audience and returns an error if it is invalid.
+// A token with no audience is taken for any: see ValidateTokenWithExactAudience.
 func (c *Client) ValidateTokenWithAudience(token string, now time.Time, audience string) error {
+	return c.validateTokenAudience(token, now, audience, false)
+}
+
+// ValidateTokenWithExactAudience is ValidateTokenWithAudience that also
+// refuses a token with no audience. Such a token is a platform sign-in, good
+// at every service that takes one; a host that has its visitors sign in for
+// itself (WithResource) takes only the tokens made for it.
+func (c *Client) ValidateTokenWithExactAudience(token string, now time.Time, audience string) error {
+	return c.validateTokenAudience(token, now, audience, true)
+}
+
+// AuthenticateWithExactAudience is AuthenticateWithAudience with the exact
+// check of ValidateTokenWithExactAudience.
+func (c *Client) AuthenticateWithExactAudience(tokens *Tokens, now time.Time, audience string) (bool, error) {
+	if err := c.ValidateTokenWithExactAudience(tokens.AccessToken, now, audience); err != nil {
+		if tokens.RefreshToken == "" {
+			return false, err
+		}
+		if err := c.Refresh(tokens); err != nil {
+			return false, err
+		}
+		// A refresh token of another sign-in makes a token for another
+		// audience: it is no more this host's than the one it replaced.
+		if err := c.ValidateTokenWithExactAudience(tokens.AccessToken, now, audience); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+func (c *Client) validateTokenAudience(token string, now time.Time, audience string, exact bool) error {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
 		return errors.New("invalid token format, expect {hdr}.{body}.{sig}")
@@ -296,7 +384,10 @@ func (c *Client) ValidateTokenWithAudience(token string, now time.Time, audience
 		return errors.New("token has expired")
 	}
 
-	// validate audience if populated
+	// validate audience if populated, or always when exact
+	if jwt.Aud == "" && exact {
+		return errors.New("missing audience")
+	}
 	if jwt.Aud != "" && jwt.Aud != audience {
 		return errors.New("invalid audience")
 	}

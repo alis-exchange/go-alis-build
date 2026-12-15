@@ -2,6 +2,7 @@ package authn
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -28,6 +29,9 @@ type loginTransactionCookie struct {
 	Nonce    string `json:"nonce"`
 	ReturnTo string `json:"return_to"`
 	Expires  int64  `json:"expires"`
+	// The PKCE verifier of a sign-in started WithPKCE. The cookie is
+	// HttpOnly, so the page's scripts never see it.
+	Verifier string `json:"verifier,omitempty"`
 }
 
 // GenerateState returns a URL-safe random value suitable for an OAuth/OIDC state parameter.
@@ -59,12 +63,22 @@ func (c *Client) StartLogin(w http.ResponseWriter, r *http.Request, redirectURI,
 		ReturnTo: returnTo,
 		Expires:  time.Now().Add(loginTransactionTTL).Unix(),
 	}
+	values, pkce := c.authorizeValues(redirectURI, state, nonce, opts...)
+	if pkce {
+		verifier, err := randomURLValue(32)
+		if err != nil {
+			return nil, err
+		}
+		transaction.Verifier = verifier
+		values.Set("code_challenge", codeChallenge(verifier))
+		values.Set("code_challenge_method", "S256")
+	}
 	if err := setLoginTransactionCookie(w, r, transaction); err != nil {
 		return nil, err
 	}
 
 	return &LoginTransaction{
-		URL:      c.AuthorizeURLWithOptions(redirectURI, state, nonce, opts...),
+		URL:      c.AuthURL + "?" + values.Encode(),
 		State:    state,
 		Nonce:    nonce,
 		ReturnTo: returnTo,
@@ -98,11 +112,17 @@ func (c *Client) CompleteLogin(w http.ResponseWriter, r *http.Request, redirectU
 		return nil, "", errors.New("state mismatch")
 	}
 
-	tokens, err := c.ExchangeCode(redirectURI, code)
+	tokens, err := c.ExchangeCodeWithVerifier(redirectURI, code, transaction.Verifier)
 	if err != nil {
 		return nil, "", err
 	}
 	return tokens, transaction.ReturnTo, nil
+}
+
+// codeChallenge is a PKCE verifier's S256 challenge (RFC 7636 §4.2).
+func codeChallenge(verifier string) string {
+	sum := sha256.Sum256([]byte(verifier))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
 func randomURLValue(byteLen int) (string, error) {
