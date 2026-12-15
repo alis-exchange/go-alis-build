@@ -113,11 +113,21 @@ var (
 	AuthClient *authn.Client
 
 	// LoginOptions, when set, returns the OpenID Connect interaction options
-	// (authn.WithPrompt, authn.WithMaxAge, authn.WithLoginHint) the login
-	// redirect for an unauthenticated browser navigation carries. Nil, the
+	// (authn.WithPrompt, authn.WithMaxAge, authn.WithLoginHint, and
+	// authn.WithPKCE and authn.WithResource for a bound sign-in) the login
+	// redirect for an unauthenticated browser navigation, and the account
+	// switch, carry. Nil, the
 	// default, leaves the redirect exactly as before; identity providers that
 	// predate the parameters ignore them.
 	LoginOptions func(r *http.Request) []authn.AuthorizeOption
+
+	// SignedIn, when set, is called at the sign-in callback once the code is
+	// exchanged and before the auth cookies are set, with the tokens they
+	// will hold. An error ends the sign-in: no cookies are set and the error
+	// is answered. A workstation's shell trades the browser's bound sign-in
+	// for its machine's own here (authn.Client.ExchangeRefreshToken), before
+	// the browser holds the cookie. Nil, the default, changes nothing.
+	SignedIn func(w http.ResponseWriter, r *http.Request, tokens *authn.Tokens) error
 
 	// What to do for unauthorized requests. By default this just returns a 401 status.
 	UnauthorizedHandler = func(w http.ResponseWriter, r *http.Request, details string) error {
@@ -365,6 +375,11 @@ func callbackHandle(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return BadRequestErr("Failed to complete login: %s", err.Error())
 	}
+	if SignedIn != nil {
+		if err := SignedIn(w, r, tokens); err != nil {
+			return err
+		}
+	}
 	setAuthCookie(w, r, AccessTokenCookie, tokens.AccessToken, 400*24*3600)
 	setAuthCookie(w, r, RefreshTokenCookie, tokens.RefreshToken, 400*24*3600)
 
@@ -390,7 +405,14 @@ func switchAccountHandle(w http.ResponseWriter, r *http.Request) error {
 		returnTo = "/"
 	}
 	callbackURI := RequestHost(r) + AuthCallbackPath
-	login, err := AuthClient.StartLogin(w, r, callbackURI, returnTo, authn.WithPrompt("select_account"))
+	// The service's own options first (a bound sign-in's PKCE and resource
+	// among them), then the account chooser.
+	var opts []authn.AuthorizeOption
+	if LoginOptions != nil {
+		opts = LoginOptions(r)
+	}
+	opts = append(opts, authn.WithPrompt("select_account"))
+	login, err := AuthClient.StartLogin(w, r, callbackURI, returnTo, opts...)
 	if err != nil {
 		return InternalServerErr("Failed to start login: %s", err.Error())
 	}

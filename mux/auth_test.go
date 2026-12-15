@@ -729,3 +729,75 @@ func TestJWTAudiences(t *testing.T) {
 		}
 	})
 }
+
+// The account switch carries the service's LoginOptions, so a bound sign-in
+// stays bound when the person switches account.
+func TestSwitchAccountHandleCarriesLoginOptions(t *testing.T) {
+	oldAuthClient, oldOptions := AuthClient, LoginOptions
+	AuthClient = authn.NewClient("https://identity.example.com")
+	LoginOptions = func(r *http.Request) []authn.AuthorizeOption {
+		return []authn.AuthorizeOption{authn.WithLoginHint("jan@example.com")}
+	}
+	defer func() { AuthClient, LoginOptions = oldAuthClient, oldOptions }()
+
+	rec := httptest.NewRecorder()
+	if err := switchAccountHandle(rec, httptest.NewRequest(http.MethodGet, "http://app.example.com"+SwitchAccountPath, nil)); err != nil {
+		t.Fatal(err)
+	}
+	authURL, err := url.Parse(rec.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect(t, authURL.Query().Get("login_hint"), "jan@example.com")
+	expect(t, authURL.Query().Get("prompt"), "select_account")
+}
+
+// SignedIn sees the tokens before the cookies are set, and an error from it
+// ends the sign-in with no cookies set.
+func TestCallbackHandleSignedIn(t *testing.T) {
+	oldAuthClient, oldSignedIn := AuthClient, SignedIn
+	defer func() { AuthClient, SignedIn = oldAuthClient, oldSignedIn }()
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(&authn.Tokens{AccessToken: "a", RefreshToken: "browser"})
+	}))
+	defer tokenServer.Close()
+	AuthClient = authn.NewClient("https://identity.example.com")
+	AuthClient.TokenURL = tokenServer.URL
+
+	callback := func() *httptest.ResponseRecorder {
+		start := httptest.NewRecorder()
+		login, err := AuthClient.StartLogin(start, httptest.NewRequest(http.MethodGet, "http://app.example.com/", nil), "http://app.example.com/auth/callback", "/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "http://app.example.com/auth/callback?code=c&state="+url.QueryEscape(login.State), nil)
+		req.AddCookie(start.Result().Cookies()[0])
+		rec := httptest.NewRecorder()
+		if err := callbackHandle(rec, req); err != nil {
+			rec.Code = -1
+		}
+		return rec
+	}
+
+	var seen string
+	SignedIn = func(w http.ResponseWriter, r *http.Request, tokens *authn.Tokens) error {
+		seen = tokens.RefreshToken
+		return nil
+	}
+	rec := callback()
+	expect(t, seen, "browser")
+	if CookieByName(rec.Result().Cookies(), RefreshTokenCookie) == nil {
+		t.Fatal("no refresh token cookie after a sign-in SignedIn accepted")
+	}
+
+	SignedIn = func(w http.ResponseWriter, r *http.Request, tokens *authn.Tokens) error {
+		return UnauthorizedErr("no")
+	}
+	rec = callback()
+	if rec.Code != -1 {
+		t.Fatalf("callback succeeded though SignedIn refused")
+	}
+	if CookieByName(rec.Result().Cookies(), RefreshTokenCookie) != nil {
+		t.Fatal("refresh token cookie set though SignedIn refused")
+	}
+}
